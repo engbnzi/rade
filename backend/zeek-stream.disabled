@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+import time
+import requests
+import os
+
+ZEEK_CONN_LOG = "/opt/zeek/logs/current/conn.log"
+BACKEND_PREDICT_URL = "http://localhost:8000/api/v1/predict"
+
+# فلترة بسيطة: لا نرسل إلا الاتصالات اللي فيها بايتات أو حزم
+def is_interesting(flow):
+    try:
+        ob = float(flow.get("orig_bytes", 0) or 0)
+        rb = float(flow.get("resp_bytes", 0) or 0)
+        op = float(flow.get("orig_pkts", 0) or 0)
+        rp = float(flow.get("resp_pkts", 0) or 0)
+        return (ob + rb + op + rp) > 0
+    except Exception:
+        return False
+
+
+def parse_conn_line(line):
+    """
+    conn.log default format (Zeek):
+    #fields ts uid id.orig_h id.orig_p id.resp_h id.resp_p proto service duration orig_bytes resp_bytes conn_state local_orig local_resp missed_bytes history orig_pkts orig_ip_bytes resp_pkts resp_ip_bytes tunnel_parents
+    """
+
+    parts = line.strip().split("\t")
+    if len(parts) < 21:
+        return None
+
+    try:
+        ts = float(parts[0]) if parts[0] not in ("-", "") else 0.0
+    except Exception:
+        ts = 0.0
+
+    rec = {
+        "ts": ts,
+        "uid": parts[1],
+        "id.orig_h": parts[2],
+        "id.orig_p": parts[3],
+        "id.resp_h": parts[4],
+        "id.resp_p": parts[5],
+        "proto": parts[6],
+        "service": parts[7] if parts[7] != "-" else "-",
+        "duration": parts[8],
+        "orig_bytes": parts[9],
+        "resp_bytes": parts[10],
+        "conn_state": parts[11],
+        "local_orig": parts[12],
+        "local_resp": parts[13],
+        "missed_bytes": parts[14],
+        "history": parts[15],
+        "orig_pkts": parts[16],
+        "orig_ip_bytes": parts[17],
+        "resp_pkts": parts[18],
+        "resp_ip_bytes": parts[19],
+        "tunnel_parents": parts[20] if len(parts) > 20 else "-",
+    }
+
+    return rec
+
+
+def build_flow_record(rec):
+    """
+    نحول Zeek conn.log -> record يناسب /api/v1/predict في rade-stage1
+    Backend يتوقع:
+      src_ip, dst_ip, protocol, bytes_sent, bytes_received,
+      packet_count, dst_port, conn_state, history, service
+    """
+
+    try:
+        orig_pkts = float(rec.get("orig_pkts", 0) or 0)
+        resp_pkts = float(rec.get("resp_pkts", 0) or 0)
+        packet_count = int(orig_pkts + resp_pkts)
+    except Exception:
+        packet_count = 0
+
+    try:
+        bytes_sent = float(rec.get("orig_bytes", 0) or 0)
+        bytes_received = float(rec.get("resp_bytes", 0) or 0)
+    except Exception:
+        bytes_sent = 0
+        bytes_received = 0
+
+    try:
+        dst_port = int(rec.get("id.resp_p", 0) or 0)
+    except Exception:
+        dst_port = 0
+
+    flow = {
+        "src_ip": rec.get("id.orig_h", "-"),
+        "dst_ip": rec.get("id.resp_h", "-"),
+        "protocol": (rec.get("proto", "tcp") or "tcp").lower(),
+        "bytes_sent": bytes_sent,
+        "bytes_received": bytes_received,
+        "packet_count": packet_count,
+        "dst_port": dst_port,
+        "conn_state": rec.get("conn_state", "SF") or "SF",
+        "history": rec.get("history", "-") or "-",
+        "service": rec.get("service", "-") or "-",
+    }
+
+    return flow
+
+
+def tail_zeek_and_send():
+    if not os.path.exists(ZEEK_CONN_LOG):
+        print(f"[ERR] conn.log not found at {ZEEK_CONN_LOG}")
+        return
+
+    print(f"[INFO] Tailing {ZEEK_CONN_LOG}")
+    print(f"[INFO] Sending flows to {BACKEND_PREDICT_URL}")
+
+    with open(ZEEK_CONN_LOG, "r") as f:
+        # اذهب لنهاية الملف: نتابع الجديد فقط
+        f.seek(0, os.SEEK_END)
+
+        while True:
+            pos = f.tell()
+            line = f.readline()
+            if not line:
+                # لا يوجد بيانات جديدة حالياً
+                time.sleep(0.2)
+                f.seek(pos)
+                continue
+
+            if line.startswith("#"):
+                # سطر تعريف / header في Zeek
+                continue
+
+            rec = parse_conn_line(line)
+            if not rec:
+                continue
+
+            flow = build_flow_record(rec)
+            if not is_interesting(rec):
+                continue
+
+            payload = {"record": flow}
+
+            try:
+                resp = requests.post(BACKEND_PREDICT_URL, json=payload, timeout=2)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    evid = data.get("evidence_id")
+                    label = data.get("label")
+                    score = data.get("threat_score")
+                    print(
+                        f"[OK] evidence_id={evid} label={label} score={score:.3f}"
+                        if isinstance(score, (int, float))
+                        else f"[OK] evidence_id={evid} label={label}"
+                    )
+                else:
+                    txt = resp.text[:200]
+                    print(
+                        f"[HTTP {resp.status_code}] while calling /api/v1/predict -> {txt}"
+                    )
+            except Exception as e:
+                print("[ERR] Failed to call backend /api/v1/predict:", e)
+                time.sleep(1)
+
+
+if __name__ == "__main__":
+    try:
+        tail_zeek_and_send()
+    except KeyboardInterrupt:
+        print("\n[INFO] Stopped by user.")
